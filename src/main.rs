@@ -1,21 +1,34 @@
 use std::env;
 use std::fs;
 
+use std::io::{BufWriter, Write};
+
 fn main() -> Result<(), Box<dyn std::error::Error + 'static>> {
     let args: Vec<String> = env::args().collect();
 
     let file_path = &args[1];
 
+    let out_file_path = format!("{file_path}.asm");
+
     let data: Vec<u8> = fs::read(file_path)?;
 
     let mut iter = data.iter().peekable();
 
-    println!("; ========================================================================");
-    println!("; {file_path}");
-    println!("; ========================================================================");
-    println!();
-    println!("bits 16");
-    println!();
+    let outf = fs::File::create(out_file_path)?;
+    let mut writer = BufWriter::new(outf);
+
+    writeln!(
+        writer,
+        "; ========================================================================"
+    )?;
+    writeln!(writer, "; {file_path}")?;
+    writeln!(
+        writer,
+        "; ========================================================================"
+    )?;
+    writeln!(writer)?;
+    writeln!(writer, "bits 16")?;
+    writeln!(writer)?;
     while let Some(&byte) = iter.next() {
         let opcode = byte >> 2;
         match opcode {
@@ -36,7 +49,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + 'static>> {
                     let rm = byte2 & 0x7;
 
                     match mod_field_encoding(&mode, &reg, &rm, &w, &d) {
-                        Ok((dst, src)) => println!("mov {dst}, {src}"),
+                        Ok((dst, src)) => writeln!(writer, "mov {dst}, {src}")?,
                         _ => panic!("Invalid mod/reg field"),
                     }
                 } else {
