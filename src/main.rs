@@ -45,6 +45,7 @@ impl Intel8086 {
         self.decode_4bit_opcode(hi, lo)
             .or_else(|| self.decode_6bit_opcode(hi, lo))
             .or_else(|| self.decode_7bit_opcode(hi, lo))
+            .or_else(|| Self::decode_8bit_opcode(hi, lo))
     }
 
     fn decode_4bit_opcode(&mut self, hi: &u8, lo: &u8) -> Option<String> {
@@ -189,36 +190,43 @@ impl Intel8086 {
                 Some(Self::mov(&dst, &src))
             }
             0b1010000 => {
-                // Memmory to accumulator
+                // Memory to accumulator
                 let w = hi & 1;
-                if w == 1 {
-                    let addr_lo = lo;
-                    let addr_hi = self
-                        .fetch_byte()
-                        .expect("Memory to accumulator with w=1 requires addr-hi byte")
-                        .unwrap();
-                    let addr = (addr_hi as u16) << 8 | (*addr_lo as u16);
-                    Some(Self::mov("ax", &format!("[{addr}]")))
-                } else {
-                    Some(Self::mov("al", &format!("[{lo}]")))
-                }
+                let (addr, acc) = self.addr_acc(lo, &w);
+                Some(Self::mov(&acc, &addr))
             }
             0b1010001 => {
                 // Accumulator to memory
-                // TODO(kevin): Consolidate mem/acc code
                 let w = hi & 1;
-                if w == 1 {
-                    let addr_lo = lo;
-                    let addr_hi = self
-                        .fetch_byte()
-                        .expect("Accumulator to memory with w=1 requires addr-hi byte")
-                        .unwrap();
-                    let addr = (addr_hi as u16) << 8 | (*addr_lo as u16);
-                    Some(Self::mov(&format!("[{addr}]"), "ax"))
-                } else {
-                    Some(Self::mov(&format!("[{lo}]"), "al"))
-                }
+                let (addr, acc) = self.addr_acc(lo, &w);
+                Some(Self::mov(&addr, &acc))
             }
+            _ => None,
+        }
+    }
+
+    fn decode_8bit_opcode(hi: &u8, lo: &u8) -> Option<String> {
+        match hi {
+            0b0111_0100 => Some(format!("je {}", *lo as i8)),
+            0b0111_1100 => Some(format!("jl {}", *lo as i8)),
+            0b0111_1110 => Some(format!("jle {}", *lo as i8)),
+            0b0111_0010 => Some(format!("jb {}", *lo as i8)),
+            0b0111_0110 => Some(format!("jbe {}", *lo as i8)),
+            0b0111_1010 => Some(format!("jp {}", *lo as i8)),
+            0b0111_0000 => Some(format!("jo {}", *lo as i8)),
+            0b0111_1000 => Some(format!("js {}", *lo as i8)),
+            0b0111_0101 => Some(format!("jne {}", *lo as i8)),
+            0b0111_1101 => Some(format!("jnl {}", *lo as i8)),
+            0b0111_1111 => Some(format!("jnle {}", *lo as i8)),
+            0b0111_0011 => Some(format!("jnb {}", *lo as i8)),
+            0b0111_0111 => Some(format!("jnbe {}", *lo as i8)),
+            0b0111_1011 => Some(format!("jnp {}", *lo as i8)),
+            0b0111_0001 => Some(format!("jno {}", *lo as i8)),
+            0b0111_1001 => Some(format!("jns {}", *lo as i8)),
+            0b1110_0010 => Some(format!("loop {}", *lo as i8)),
+            0b1110_0001 => Some(format!("loopz {}", *lo as i8)),
+            0b1110_0000 => Some(format!("loopnz {}", *lo as i8)),
+            0b1110_0011 => Some(format!("jcxz {}", *lo as i8)),
             _ => None,
         }
     }
@@ -277,6 +285,19 @@ impl Intel8086 {
 
     fn disp_8(&mut self) -> i16 {
         self.fetch_byte().expect("Expected disp-lo byte.").unwrap() as i8 as i16
+    }
+
+    fn addr_acc(&mut self, addr_lo: &u8, w: &u8) -> (String, String) {
+        if *w == 1 {
+            let addr_hi = self
+                .fetch_byte()
+                .expect("Accumulator to memory with w=1 requires addr-hi byte")
+                .unwrap();
+            let addr = (addr_hi as u16) << 8 | (*addr_lo as u16);
+            (format!("[{addr}]"), "ax".to_string())
+        } else {
+            (format!("[{addr_lo}]"), "al".to_string())
+        }
     }
 
     fn imm2acc(&mut self, data: &u8, w: &u8) -> (String, String) {
