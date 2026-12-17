@@ -1,28 +1,351 @@
 use std::env;
-use std::fs;
+use std::fs::{self, File};
 
-use std::io::{BufWriter, Write};
-use std::iter::Peekable;
+use std::io::{self, BufReader, BufWriter, Bytes, Read, Write};
 
 /*
  *
  * Disassembler for Intel 8086
  *
- * TODO(kevin): Add proper error handling
+ * Take binary and decode it to assembly.
  *
  */
 
-fn main() -> Result<(), Box<dyn std::error::Error + 'static>> {
+struct Intel8086 {
+    bytes: Bytes<BufReader<File>>,
+}
+
+impl Intel8086 {
+    const REG: [[&str; 2]; 8] = [
+        ["al", "ax"],
+        ["cl", "cx"],
+        ["dl", "dx"],
+        ["bl", "bx"],
+        ["ah", "sp"],
+        ["ch", "bp"],
+        ["dh", "si"],
+        ["bh", "di"],
+    ];
+
+    const RM: [&str; 8] = [
+        "bx + si", "bx + di", "bp + si", "bp + di", "si", "di", "bp", "bx",
+    ];
+
+    fn new(file: File) -> Self {
+        Self {
+            bytes: BufReader::new(file).bytes(),
+        }
+    }
+
+    fn fetch_byte(&mut self) -> io::Result<Option<u8>> {
+        self.bytes.next().transpose()
+    }
+
+    fn decode(&mut self, hi: &u8, lo: &u8) -> Option<String> {
+        self.decode_4bit_opcode(hi, lo)
+            .or_else(|| self.decode_6bit_opcode(hi, lo))
+            .or_else(|| self.decode_7bit_opcode(hi, lo))
+    }
+
+    fn decode_4bit_opcode(&mut self, hi: &u8, lo: &u8) -> Option<String> {
+        let opcode = hi >> 4;
+        match opcode {
+            0b1011 => {
+                let w = (hi >> 3) & 1;
+                let dst = Self::register(&(hi & 0x7), &w)
+                    .expect("reg is required for immediate to register move");
+                let data = if w == 0 {
+                    format!("{}", *lo as i8)
+                } else {
+                    let byte = self
+                        .fetch_byte()
+                        .expect("Expected hi byte for imm16")
+                        .unwrap();
+                    let imm = ((byte as u16) << 8) | (*lo as u16);
+                    format!("{}", imm as i16)
+                };
+                Some(Self::mov(&dst, &data))
+            }
+            _ => None,
+        }
+    }
+
+    fn bytes_to_dst_src(&mut self, hi: &u8, lo: &u8) -> (String, String) {
+        let d = (hi >> 1) & 0x1;
+        let w = hi & 0x1;
+        let mode = lo >> 6;
+        let reg = (lo >> 3) & 0x7;
+        let rm = lo & 0x7;
+        let reg_op = Self::register(&reg, &w).expect("from_to_reg_mem requires valid reg");
+        let rm_op = self.mode(&rm, &mode, Some(&w));
+        if d == 1 {
+            (reg_op, rm_op)
+        } else {
+            (rm_op, reg_op)
+        }
+    }
+
+    fn decode_6bit_opcode(&mut self, hi: &u8, lo: &u8) -> Option<String> {
+        let opcode = hi >> 2;
+        match opcode {
+            0b100_010 => {
+                let (dst, src) = self.bytes_to_dst_src(hi, lo);
+                Some(Self::mov(&dst, &src))
+            }
+            0b000_000 => {
+                let (dst, src) = self.bytes_to_dst_src(hi, lo);
+                Some(Self::add(&dst, &src))
+            }
+            0b001_010 => {
+                let (dst, src) = self.bytes_to_dst_src(hi, lo);
+                Some(Self::sub(&dst, &src))
+            }
+            0b001_110 => {
+                let (dst, src) = self.bytes_to_dst_src(hi, lo);
+                Some(Self::cmp(&dst, &src))
+            }
+            0b100_000 => {
+                // Immediate to Register/Memory
+                let s = (hi >> 1) & 1;
+                let w = hi & 1;
+                let alu_op = (lo >> 3) & 0b111;
+                let mode = (lo >> 6) & 0b11;
+                let rm = lo & 0b111;
+
+                let dst = self.mode(&rm, &mode, Some(&w));
+                let data = if s == 1 {
+                    // Sign-extend 8-bit Immediate to 16-bit
+                    if w == 1 {
+                        let byte = self
+                            .fetch_byte()
+                            .expect("Expected lo byte for imm8")
+                            .unwrap();
+
+                        format!("{}", byte as i8 as i16)
+                    } else {
+                        panic!("Sign-extension requires w = 0b1");
+                    }
+                } else if w == 1 {
+                    let hi_imm = self
+                        .fetch_byte()
+                        .expect("Expected hi byte for imm16")
+                        .unwrap();
+
+                    let lo_imm = self
+                        .fetch_byte()
+                        .expect("Expected lo byte for imm16")
+                        .unwrap();
+                    format!("{}", (hi_imm as u16) << 8 | (lo_imm as u16))
+                } else {
+                    let lo_imm = self
+                        .fetch_byte()
+                        .expect("Expected lo byte for imm8")
+                        .unwrap();
+                    format!("{}", lo_imm)
+                };
+
+                match alu_op {
+                    0b000 => Some(Self::add(&dst, &data)),
+                    0b101 => Some(Self::sub(&dst, &data)),
+                    0b111 => Some(Self::cmp(&dst, &data)),
+                    _ => panic!("Not supported."),
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn decode_7bit_opcode(&mut self, hi: &u8, lo: &u8) -> Option<String> {
+        let opcode = hi >> 1;
+        match opcode {
+            0b0000010 => {
+                // Immediate to accumulator (add)
+                let w = hi & 1;
+                let (dst, src) = self.imm2acc(lo, &w);
+                Some(Self::add(&dst, &src))
+            }
+            0b0010110 => {
+                let w = hi & 1;
+                let (dst, src) = self.imm2acc(lo, &w);
+                Some(Self::sub(&dst, &src))
+            }
+            0b0011110 => {
+                let w = hi & 1;
+                let (dst, src) = self.imm2acc(lo, &w);
+                Some(Self::cmp(&dst, &src))
+            }
+            0b1100011 => {
+                // Immediate to register/memory
+                // mov [1 1 0 0 0 1 1 w | mod 0 0 0 r/m | disp-lo | disp-hi | data | data if w == 1]
+                let w = hi & 1;
+                let mode = (lo >> 6) & 0x7;
+                let rm = lo & 0x7;
+                let dst = self.mode(&rm, &mode, Some(&w));
+                let src = if w == 1 {
+                    format!("{}", self.disp_16())
+                } else {
+                    format!("{}", self.disp_8())
+                };
+                Some(Self::mov(&dst, &src))
+            }
+            0b1010000 => {
+                // Memmory to accumulator
+                let w = hi & 1;
+                if w == 1 {
+                    let addr_lo = lo;
+                    let addr_hi = self
+                        .fetch_byte()
+                        .expect("Memory to accumulator with w=1 requires addr-hi byte")
+                        .unwrap();
+                    let addr = (addr_hi as u16) << 8 | (*addr_lo as u16);
+                    Some(Self::mov("ax", &format!("[{addr}]")))
+                } else {
+                    Some(Self::mov("al", &format!("[{lo}]")))
+                }
+            }
+            0b1010001 => {
+                // Accumulator to memory
+                // TODO(kevin): Consolidate mem/acc code
+                let w = hi & 1;
+                if w == 1 {
+                    let addr_lo = lo;
+                    let addr_hi = self
+                        .fetch_byte()
+                        .expect("Accumulator to memory with w=1 requires addr-hi byte")
+                        .unwrap();
+                    let addr = (addr_hi as u16) << 8 | (*addr_lo as u16);
+                    Some(Self::mov(&format!("[{addr}]"), "ax"))
+                } else {
+                    Some(Self::mov(&format!("[{lo}]"), "al"))
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn register(reg: &u8, w: &u8) -> Option<String> {
+        if *reg > 7 || *w > 2 {
+            None
+        } else {
+            Some(Self::REG[*reg as usize][*w as usize].to_string())
+        }
+    }
+
+    fn mode(&mut self, rm: &u8, mode: &u8, w: Option<&u8>) -> String {
+        let eac = Self::RM[*rm as usize];
+        match mode {
+            0b00 => {
+                // Memory mode (No displacement except R/M = 0b110)
+                if *rm == 0b110 {
+                    format!("[{}]", self.disp_16())
+                } else {
+                    // Direct Address
+                    format!("[{eac}]").to_string()
+                }
+            }
+            0b01 => {
+                // Memory mode (8-bit displacement)
+                let disp_8 = self.disp_8();
+                if disp_8 < 0 {
+                    format!("[{eac} - {}]", -disp_8)
+                } else {
+                    format!("[{eac} + {}]", disp_8)
+                }
+            }
+            0b10 => {
+                // Memory mode (16-bit displacement)
+                let disp_16 = self.disp_16() as i16;
+                if disp_16 < 0 {
+                    format!("[{eac} - {}]", -disp_16)
+                } else {
+                    format!("[{eac} + {}]", disp_16)
+                }
+            }
+            0b11 => {
+                assert!(w.is_some());
+                Self::register(rm, w.unwrap()).unwrap()
+            }
+            _ => panic!("Invalid mode."),
+        }
+    }
+
+    fn disp_16(&mut self) -> u16 {
+        let disp_lo = self.fetch_byte().expect("Expected disp-lo byte.").unwrap();
+        let disp_hi = self.fetch_byte().expect("Expected disp-hi byte.").unwrap();
+        ((disp_hi as u16) << 8) | (disp_lo as u16)
+    }
+
+    fn disp_8(&mut self) -> i16 {
+        self.fetch_byte().expect("Expected disp-lo byte.").unwrap() as i8 as i16
+    }
+
+    fn imm2acc(&mut self, data: &u8, w: &u8) -> (String, String) {
+        if *w == 1 {
+            let data2 = self
+                .fetch_byte()
+                .expect("Expected data byte for w=1")
+                .unwrap();
+            let imm16 = ((data2 as u16) << 8) | (*data as u16);
+            ("ax".to_string(), format!("{}", imm16))
+        } else {
+            ("al".to_string(), format!("{}", *data as i8))
+        }
+    }
+
+    fn add(dst: &str, src: &str) -> String {
+        Self::bop("add", dst, src)
+    }
+
+    fn sub(dst: &str, src: &str) -> String {
+        Self::bop("sub", dst, src)
+    }
+
+    fn cmp(dst: &str, src: &str) -> String {
+        Self::bop("cmp", dst, src)
+    }
+
+    fn mov(dst: &str, src: &str) -> String {
+        Self::bop("mov", dst, src)
+    }
+
+    fn bop(instr: &str, dst: &str, src: &str) -> String {
+        format!("{instr} {dst}, {src}")
+    }
+
+    pub fn run(&mut self) {
+        while let Ok(Some(byte)) = self.fetch_byte() {
+            if let Ok(Some(byte2)) = self.fetch_byte() {
+                match self.decode(&byte, &byte2) {
+                    Some(instr) => println!("{instr}\n"),
+                    None => {
+                        println!("{byte:08b} {byte2:08b}");
+                        println!("Decode error\n")
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn main() -> io::Result<()> {
     let args: Vec<String> = env::args().collect();
 
     let file_path = &args[1];
 
-    let out_file_path = format!("{file_path}.asm");
+    // let out_file_path = format!("{file_path}.asm");
 
-    let data: Vec<u8> = fs::read(file_path)?;
+    let file = File::open(file_path)?;
 
-    let mut iter = data.iter().peekable();
+    let mut cpu = Intel8086::new(file);
 
+    cpu.run();
+
+    Ok(())
+}
+
+#[allow(unused)]
+fn to_file(file_path: &str, out_file_path: &str) -> io::Result<()> {
+    // TODO(kevin): Support write to stdout or file
     let outf = fs::File::create(out_file_path)?;
     let mut writer = BufWriter::new(outf);
 
@@ -39,248 +362,5 @@ fn main() -> Result<(), Box<dyn std::error::Error + 'static>> {
     writeln!(writer, "bits 16")?;
     writeln!(writer)?;
 
-    // 4-bit opcode
-    // 1 0 1 1 w reg (Immediate to Register)
-    // 6-bit opcode
-    // 1 0 0 0 1 0 d w (Reg/Mem to/from Reg)
-    while let Some(&byte) = iter.next() {
-        let opcode = decode_opcode(byte);
-        match opcode {
-            // mov (1 0 0 0 1 0)
-            0x22 => {
-                // d == 1 -> REG is dest
-                // d == 0 -> REG is src
-                let d = (byte >> 1) & 0x1;
-
-                // w == 1 -> word
-                // w == 0 -> byte
-                let w = byte & 0x1;
-
-                if let Some(&byte2) = iter.next() {
-                    let mode = byte2 >> 6;
-
-                    let reg = (byte2 >> 3) & 0x7;
-                    let rm = byte2 & 0x7;
-
-                    match mod_field_encoding(&mut iter, &mode, &reg, &rm, &w, &d) {
-                        Ok((dst, src)) => writeln!(writer, "mov {dst}, {src}")?,
-                        _ => panic!("Invalid mod/reg field"),
-                    }
-                } else {
-                    panic!("Missing byte2 for MOV");
-                }
-            }
-            // Immediate to Register
-            0xB => {
-                let w = (byte >> 3) & 0x1;
-                let reg = byte & 0x7;
-                let dst = reg_field_encoding(&reg, &w).unwrap();
-                let lo = *iter.next().expect("expected low byte");
-                if w == 1 {
-                    let hi = *iter.next().expect("expected high byte");
-                    let imm = ((hi as u16) << 8 | (lo as u16)) as i16;
-                    writeln!(writer, "mov {dst}, {imm}")?
-                } else {
-                    let imm = lo as i8;
-                    writeln!(writer, "mov {dst}, {imm}")?
-                }
-            }
-            _ => println!("UNKNOWN"),
-        }
-    }
-
     Ok(())
-}
-
-fn decode_opcode(byte: u8) -> u8 {
-    let hi = byte >> 4;
-    if hi == 0b1011 { hi } else { byte >> 2 }
-}
-
-fn mod_field_encoding<'a, I>(
-    iter: &mut Peekable<I>,
-    mode: &u8,
-    reg: &u8,
-    rm: &u8,
-    w: &u8,
-    d: &u8,
-) -> Result<(String, String), Box<dyn std::error::Error + 'static>>
-where
-    I: Iterator<Item = &'a u8>,
-{
-    match mode {
-        0b11 => {
-            // Register Mode (No displacement)
-            let (src, dst) = if *d == 1 {
-                (reg_field_encoding(reg, w), reg_field_encoding(rm, w))
-            } else {
-                (reg_field_encoding(rm, w), reg_field_encoding(reg, w))
-            };
-
-            match (&src, &dst) {
-                (Ok(reg1), Ok(reg2)) => Ok((reg1.clone(), reg2.clone())),
-                _ => panic!("missing a register"),
-            }
-        }
-        0b00 => match rm {
-            // Memory Mode (No displacement)
-            0b000 => src_dst_mem_reg(d, w, reg, "bx + si".to_string()),
-            0b001 => src_dst_mem_reg(d, w, reg, "bx + di".to_string()),
-            0b010 => src_dst_mem_reg(d, w, reg, "bp + si".to_string()),
-            0b011 => src_dst_mem_reg(d, w, reg, "bp + di".to_string()),
-            0b100 => src_dst_mem_reg(d, w, reg, "si".to_string()),
-            0b101 => src_dst_mem_reg(d, w, reg, "di".to_string()),
-            0b110 => {
-                let lo = *iter.next().expect("expected low byte");
-                let hi = *iter.next().expect("expected high byte");
-                let dir_addr = (hi as u16) << 8 | (lo as u16);
-                src_dst_mem_reg(d, w, reg, dir_addr.to_string())
-            }
-            0b111 => src_dst_mem_reg(d, w, reg, "bx".to_string()),
-            _ => panic!("invalid R/M value"),
-        },
-        0b01 => {
-            let lo = *iter.next().expect("expected low byte");
-            match rm {
-                // Memory Mode (8-bit displacement)
-                0b000 => src_dst_mem_reg(d, w, reg, format!("bx + si + {lo}")),
-                0b001 => src_dst_mem_reg(d, w, reg, format!("bx + di + {lo}")),
-                0b010 => src_dst_mem_reg(d, w, reg, format!("bp + si + {lo}")),
-                0b011 => src_dst_mem_reg(d, w, reg, format!("bp + di + {lo}")),
-                0b100 => src_dst_mem_reg(d, w, reg, format!("si + {lo}")),
-                0b101 => src_dst_mem_reg(d, w, reg, format!("di + {lo}")),
-                0b110 => src_dst_mem_reg(d, w, reg, format!("bp + {lo}")),
-                0b111 => src_dst_mem_reg(d, w, reg, format!("bx + {lo}")),
-                _ => panic!("invalid R/M value"),
-            }
-        }
-        0b10 => {
-            // Memory Mode (16-bit displacement)
-            // TODO(kevin): Add memory mode with displacement
-            let lo = *iter.next().expect("expected low byte");
-            let hi = *iter.next().expect("expected high byte");
-            let ea = (hi as u16) << 8 | (lo as u16);
-            match rm {
-                // Memory Mode (8-bit displacement)
-                0b000 => src_dst_mem_reg(d, w, reg, format!("bx + si + {ea}")),
-                0b001 => src_dst_mem_reg(d, w, reg, format!("bx + di + {ea}")),
-                0b010 => src_dst_mem_reg(d, w, reg, format!("bp + si + {ea}")),
-                0b011 => src_dst_mem_reg(d, w, reg, format!("bp + di + {ea}")),
-                0b100 => src_dst_mem_reg(d, w, reg, format!("si + {ea}")),
-                0b101 => src_dst_mem_reg(d, w, reg, format!("di + {ea}")),
-                0b110 => src_dst_mem_reg(d, w, reg, format!("bp + {ea}")),
-                0b111 => src_dst_mem_reg(d, w, reg, format!("bx + {ea}")),
-                _ => panic!("invalid R/M value"),
-            }
-        }
-        _ => panic!("Invalid MOD field"),
-    }
-}
-
-fn src_dst_mem_reg(
-    d: &u8,
-    w: &u8,
-    reg: &u8,
-    ea: String,
-) -> Result<(String, String), Box<dyn std::error::Error + 'static>> {
-    let (src, dst) = if *d == 1 {
-        (reg_field_encoding(reg, w), Ok(format!("[{ea}]")))
-    } else {
-        (Ok(format!("[{ea}]")), reg_field_encoding(reg, w))
-    };
-
-    match (&src, &dst) {
-        // TODO(kevin): Rename reg mem
-        (Ok(reg1), Ok(reg2)) => Ok((reg1.clone(), reg2.clone())),
-        _ => panic!("missing something"),
-    }
-}
-
-fn reg_field_encoding(reg: &u8, w: &u8) -> Result<String, Box<dyn std::error::Error + 'static>> {
-    // TODO(kevin): find a cleaner way to extract the registers.
-    match reg {
-        0x0 => {
-            if w == &0x0u8 {
-                Ok(String::from("al"))
-            } else {
-                Ok(String::from("ax"))
-            }
-        }
-        0x1 => {
-            if w == &0x0u8 {
-                Ok(String::from("cl"))
-            } else {
-                Ok(String::from("cx"))
-            }
-        }
-        0x2 => {
-            if w == &0x0u8 {
-                Ok(String::from("dl"))
-            } else {
-                Ok(String::from("dx"))
-            }
-        }
-        0x3 => {
-            if w == &0x0u8 {
-                Ok(String::from("bl"))
-            } else {
-                Ok(String::from("bx"))
-            }
-        }
-        0x4 => {
-            if w == &0x0u8 {
-                Ok(String::from("ah"))
-            } else {
-                Ok(String::from("sp"))
-            }
-        }
-        0x5 => {
-            if w == &0x0u8 {
-                Ok(String::from("ch"))
-            } else {
-                Ok(String::from("bp"))
-            }
-        }
-        0x6 => {
-            if w == &0x0u8 {
-                Ok(String::from("dh"))
-            } else {
-                Ok(String::from("si"))
-            }
-        }
-        0x7 => {
-            if w == &0x0u8 {
-                Ok(String::from("bh"))
-            } else {
-                Ok(String::from("di"))
-            }
-        }
-        _ => {
-            panic!("Incorrect reg value.");
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn decode_mov_register_to_register_byte_one() {
-        let byte = 0b10001001u8;
-        assert_eq!(decode_opcode(byte), 0x22);
-    }
-
-    #[test]
-    fn decode_mov_immediate_to_register_opcode() {
-        let byte = 0b1011_1000u8;
-        assert_eq!(decode_opcode(byte), 0xB);
-    }
-
-    #[test]
-    fn neg_12() {
-        let x = 0b1111_0100u8;
-        assert_eq!(x, 244);
-        assert_eq!(x as i8, -12);
-    }
 }
