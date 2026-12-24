@@ -1,5 +1,7 @@
 #![allow(dead_code, unused_variables)]
 
+mod sim86_decode;
+
 use std::env;
 use std::fmt;
 use std::fs::File;
@@ -276,13 +278,13 @@ impl Registers {
     fn write(&mut self, reg: &Reg, val: &Value) {
         match val {
             Value::U8(v) => match reg.2 {
-                RegPart::Low => self.file[reg.1] &= *v as u16,
-                RegPart::High => self.file[reg.1] &= (*v as u16) << 8,
+                RegPart::Low => self.file[reg.1] |= *v as u16,
+                RegPart::High => self.file[reg.1] |= (*v as u16) << 8,
                 RegPart::Full => self.file[reg.1] = *v as u16,
             },
             Value::U16(v) => match reg.2 {
-                RegPart::Low => self.file[reg.1] &= *v,
-                RegPart::High => self.file[reg.1] &= *v,
+                RegPart::Low => self.file[reg.1] |= *v,
+                RegPart::High => self.file[reg.1] |= *v,
                 RegPart::Full => self.file[reg.1] = *v,
             },
             Value::I8(v) => todo!(),
@@ -302,6 +304,10 @@ impl fmt::Display for Registers {
         writeln!(f, "     bp: {:#06x} ({})", self.file[5], self.file[5])?;
         writeln!(f, "     si: {:#06x} ({})", self.file[6], self.file[6])?;
         writeln!(f, "     di: {:#06x} ({})", self.file[7], self.file[7])?;
+        writeln!(f, "     es: {:#06x} ({})", self.file[8], self.file[8])?;
+        writeln!(f, "     cs: {:#06x} ({})", self.file[9], self.file[9])?;
+        writeln!(f, "     ss: {:#06x} ({})", self.file[10], self.file[10])?;
+        writeln!(f, "     ds: {:#06x} ({})", self.file[10], self.file[11])?;
         Ok(())
     }
 }
